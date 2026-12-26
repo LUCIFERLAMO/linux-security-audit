@@ -1,410 +1,104 @@
-# Security report 
-
-import subprocess 
-import json # when dealing with json data import json, less headache in prasing
-
-
-def get_cpu():
-    # cpu architecutire
-
-    architecture = subprocess.run(
-        'lscpu | grep -i "Model name" | cut -d ":" -f 2| xargs',
-        capture_output=True,
-        shell=True,
-        text=True
-        
-        
-    )
-
-    print(f"CPU MODEL: {architecture.stdout}")
+"""Read-only snapshot of the local Linux host, with independent checks."""
+import os
+import shutil
+import subprocess
+from pathlib import Path
 
 
-def get_ram():
-    # how much ram is present
-
-    ram = subprocess.run(
-        ["free","-h"],
-        capture_output=True,
-        text=True
-    )
-
-    lines = ram.stdout.splitlines() # splits a string into a list of separate lines
-
-    line = lines[1].split()
-
-    total_ram = line[1]
-    used_ram = line[2]
-    free_ram = line[3]
-
-    print(f"Total RAM: {total_ram}")
-    print(f"Used RAM: {used_ram}")
-    print(f"Free RAM: {free_ram}")
+def run(*args):
+    return subprocess.run(
+        args, check=True, capture_output=True, text=True, errors="replace",
+        timeout=15, env={**os.environ, "LC_ALL": "C"}
+    ).stdout.strip()
 
 
-def get_disk():
-    # -- 
-    # memory 
-
-    memory = subprocess.run(
-        ["df","-h","/"],
-        capture_output=True,
-        text=True
-    )
-
-    print()
-    #print(memory.stdout)
-    lines = memory.stdout.splitlines()
-
-    memory_data = lines[1].split()
-
-    disk = memory_data[0]
-    total_space = memory_data[1]
-    used_space = memory_data[2]
-    avaliable_space = memory_data[3]
-    used_percentage = memory_data[4]
-
-    print()
-    print(f"Disk: {disk}")
-    print(f"Total Space: {total_space}")
-    print(f"Used Space: {used_space}")
-    print(f"Available Space: {avaliable_space}")
-    print(f"Used Percentage: {used_percentage}")
+def cpu():
+    for line in run("lscpu").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "Model name":
+            return value.strip()
+    return os.uname().machine
 
 
-def get_partitions():
-    # disk partition
-
-    disk_partition = subprocess.run(
-        ["lsblk","-J"],
-        capture_output=True,
-        text=True
-    )
-    print()
-
-    #print(disk_partition.stdout)
-    # load -> reads the json from a file
-    # loads -> reads the json from a String
-
-    d = json.loads(disk_partition.stdout) # now its a proper dictionary
-    disk_json = d["blockdevices"]
-
-    for device in disk_json:
-        print(f'Name of the device: {device["name"]}')
-
-        if device.get("children",[]):
-            print(f'Partition Exists for {device["name"]}')
-            print("Listing it out....")
-            print()
-
-            for partition in device.get("children",[]):
-                print(f'Name: {partition["name"]}')
-                print(f'Size: {partition["size"]}')
-                print(f'Mountpoints: {partition["mountpoints"]}')
-                print("-"*25)
-
-        print()
+def ram():
+    for line in run("free", "-h").splitlines():
+        if line.startswith("Mem:"):
+            total, used, free = line.split()[1:4]
+            return f"Total RAM: {total}   Used RAM: {used}   Free RAM: {free}"
+    raise ValueError("No memory row")
 
 
-def get_users():
-    # -- 
-    # user / service details 
-    #
-
-    userandservice = subprocess.run(
-        'cat /etc/passwd | cut -d ":" -f 1,6,7',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
+def disk():
+    total, used, free = shutil.disk_usage("/")
+    return f"{used / 2**30:.1f} GiB used of {total / 2**30:.1f} GiB, {free / 2**30:.1f} GiB available"
 
 
-    data = userandservice.stdout.splitlines()
+def accounts():
+    rows = []
+    for line in Path("/etc/passwd").read_text(errors="replace").splitlines():
+        fields = line.split(":")
+        if len(fields) == 7:
+            rows.append(f"{fields[0]}  {fields[5]}  {fields[6]}")
+    return "\n".join(rows)
 
-    for user in data:
-        info = user.split(":")
-        print(f"Username: {info[0]}")
-        print(f"Home: {info[1]}")
-        print(f"Shell: {info[2]}")
-        print()
+
+def nameservers(text):
+    servers = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] == "nameserver":
+            servers.append(fields[1])
+    return "\n".join(servers)
 
 
-def get_network():
-    # -- 
-    # getting all the network interaces ipv4 address and its interfaces
-
-    ipv4 = subprocess.run(
-        ["ip","-4","-o","addr"],
-        capture_output=True,
-        text=True
-    )
-
-    print()
-    #print(ipv4.stdout)
-
-    ipv4_lines = ipv4.stdout.splitlines()
-
-    for line in ipv4_lines:
-        interface = line.split()
-        ip = interface[3]
-
-        if ip.startswith("127."):
+def listeners(text):
+    rows = []
+    counts = {"tcp": 0, "udp": 0}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] not in counts:
             continue
-
-        print(f"Interface: {interface[1]}")
-        print(f"IPV4 Address: {interface[3]}")
-
-    #--
-    # printing ipv6 adddress
-
-    ipv6 = subprocess.run(
-        ["ip","-6","-o","addr"], # new learn
-        capture_output=True,
-        text=True
-    )
-
-    ipv6_lines = ipv6.stdout.splitlines()
-
-    for line in ipv6_lines:
-        interface = line.split()
-
-        if interface[3].startswith("::1"):
-            continue
-
-        print(f"Interface: {interface[1]}")
-        print(f"IPV6: {interface[3]}")
-
-    print()
+        proto, state = fields[:2]
+        if (proto, state) in {("tcp", "LISTEN"), ("udp", "UNCONN")}:
+            counts[proto] += 1
+            rows.append(f"{proto.upper()}  {fields[4]}")
+    rows.extend(f"Total {key.upper()}: {value}" for key, value in counts.items())
+    return "\n".join(rows)
 
 
-def get_gateway():
-    # -- 
-    #printing the default gateway 
-    gateway = subprocess.run(
-        ["ip","route"],
-        capture_output=True,
-        text=True
-    )
-
-    gateway_lines = gateway.stdout.splitlines()
-
-    for line in gateway_lines:
-        default = line.split()
-
-        if default[0] == "default":
-            print(f"The default Gateway is: {default[2]} of interface: {default[4]}")
-
-    print()
-
-
-def get_dns():
-    #-- 
-    # dns server resolver
-
-    dns = subprocess.run(
-        ["cat", "/etc/resolv.conf"],
-        capture_output=True,
-        text=True 
-    )
-
-    dns_lines = dns.stdout.splitlines()[1:]
-
-
-    for line in dns_lines:
-        dns_data = line.split()
-        print(f"Name Server: {dns_data[1]}")
-
-
-
-def get_ports():
-    # --
-    # counting the tcp and udp connections
-    # Local Address:Port → Where MY program is listening/connected
-    # Peer Address:Port  → Where the OTHER endpoint is
-    # State              → Current TCP connection state
-
-    tcpandudp = subprocess.run(
-        ["ss","-tuln"],
-        capture_output=True,
-        text=True
-    )
-
-    tcp_udp_lines = tcpandudp.stdout.splitlines()
-    tcp = []
-    udp = []
-
-
-    for line in tcp_udp_lines:
-        data = line.split()
-
-        # only the listning ports
-        if data[1] == "LISTEN" and data[0] == "tcp":
-            tcp.append(data[4])
-
-        elif data[1] == "LISTEN" and data[0] == "udp":
-            udp.append(data[4])
-
-    print()
-
-    if tcp:
-        print("TCP: local <address:port>")
-        for address in tcp:
-            add,port = address.split(":")
-            print(f"{add}:{port}")
-
-    print()
-    if udp:
-        print("UDP: local <address:port>")
-        for address in udp:
-            add,port = address.split(":")
-            print(f"{add}:{port}")
-
-
-    # mistake .counts -> counts the arg u pass to it not the cntents of the list
-    print(f"Total TCP: {len(tcp)}")
-    print(f"Total UDP: {len(udp)}")
-
-
-def get_logs():
-    # ---------
-    # counting logs
-
-    failed_pass = subprocess.run(
-        'journalctl | grep -i "Failed password"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"Failed Password: {len(failed_pass.stdout.splitlines())}")
-
-
-    authentication_failure = subprocess.run(
-        'journalctl | grep -i "authentication failure"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"Authentication failure: {len(authentication_failure.stdout.splitlines())}")
-
-    Permission_denied = subprocess.run(
-        'journalctl | grep -i "Permission denied"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"Permission_denied: {len(Permission_denied.stdout.splitlines())}")
-
-    #
-
-    sudo = subprocess.run(
-        'journalctl | grep -i "sudo"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"sudo: {len(sudo.stdout.splitlines())}")
-
-    #
-    ssh = subprocess.run(
-        'journalctl | grep -i "ssh"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"ssh: {len(ssh.stdout.splitlines())}")
-
-    #
-    error = subprocess.run(
-        'journalctl | grep -i "error"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"error: {len(error.stdout.splitlines())}")
-
-    #
-    warning = subprocess.run(
-        'journalctl | grep -i "warning"',
-        shell=True,
-        capture_output=True,
-        text=True
-    )
-
-    print(f"warning: {len(warning.stdout.splitlines())}")
+def logs():
+    text = run("journalctl", "--no-pager", "-q", "-n", "1000", "-o", "short")
+    if not text or text == "-- No entries --":
+        return "No journal entries visible to this user."
+    lines = text.lower().splitlines()
+    terms = ("failed password", "authentication failure", "permission denied",
+             "sudo", "ssh", "error", "warning")
+    return "\n".join(f"{term}: {sum(term in line for line in lines)}" for term in terms)
 
 
 def generate_report():
-
-    print()
-    print("=" * 60)
-    print("                 LINUX SECURITY AUDIT")
-    print("=" * 60)
-    print()
-
-    print("─" * 60)
-    print("                    SYSTEM INFORMATION")
-    print("─" * 60)
-    print()
-
-    get_cpu()
-    print()
-    get_ram()
-    print()
-    get_disk()
-
-    print()
-    print("─" * 60)
-    print("                    DISK PARTITIONS")
-    print("─" * 60)
-    print()
-
-    get_partitions()
-
-    print()
-    print("─" * 60)
-    print("                    USER ACCOUNTS")
-    print("─" * 60)
-    print()
-
-    get_users()
-
-    print()
-    print("─" * 60)
-    print("                    NETWORK INFORMATION")
-    print("─" * 60)
-    print()
-
-    get_network()
-    get_gateway()
-    get_dns()
-
-    print()
-    print("─" * 60)
-    print("                    LISTENING PORTS")
-    print("─" * 60)
-    print()
-
-    get_ports()
-
-    print()
-    print("─" * 60)
-    print("                    SECURITY LOGS")
-    print("─" * 60)
-    print()
-
-    get_logs()
-
-    print()
-    print("=" * 60)
-    print("                    AUDIT COMPLETE")
-    print("=" * 60)
-    print()
+    checks = [
+        ("CPU model", cpu),
+        ("Memory", ram),
+        ("Root filesystem", disk),
+        ("Disk partitions", lambda: run("lsblk", "-o", "NAME,SIZE,TYPE,MOUNTPOINT")),
+        ("User accounts (name, home, shell)", accounts),
+        ("Network addresses", lambda: run("ip", "-brief", "address")),
+        ("IPv4 default routes", lambda: run("ip", "-4", "route", "show", "default")),
+        ("IPv6 default routes", lambda: run("ip", "-6", "route", "show", "default")),
+        ("DNS servers", lambda: nameservers(Path("/etc/resolv.conf").read_text())),
+        ("Listening ports", lambda: listeners(run("ss", "-H", "-tuln"))),
+        ("Security logs (keyword counts, last 1000 visible entries)", logs),
+    ]
+    print("LINUX SECURITY AUDIT")
+    for title, check in checks:
+        print(f"\n--- {title} ---")
+        try:
+            print(check() or "None reported")
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            print(f"Unavailable: {error}")
+    print("\nAUDIT COMPLETE")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     generate_report()
